@@ -1,0 +1,16 @@
+{
+  "ownerUserId": 123456789,
+  "privateChatId": 123456789,
+  "workspaces": [
+    {
+      "id": "my-project",
+      "label": "My Project",
+      "root": "D:\\projects\\my-project"
+    }
+  ],
+  "codexVersionPattern": "^codex-cli 0\\.151\\.0-alpha\\.7\\.2$",
+  "historyPageSize": 5,
+  "maxUploadBytes": 10485760,
+  "maxDownloadBytes": 47185920,
+  "inboxQuotaBytes": 262144000
+}

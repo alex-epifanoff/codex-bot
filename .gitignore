@@ -1,0 +1,31 @@
+node_modules/
+dist/
+coverage/
+*.log
+
+# Local configuration and secrets
+config.local.json
+config.*.local.json
+.env
+.env.*
+!.env.example
+.npmrc
+*.clixml
+control-state.json
+
+# Local agent verification output (regenerated per machine/session)
+.claude/verification-report.md
+.claude/consistency-report.md
+.claude/tasks/
+
+# A workspace may also be used for Telegram uploads.
+.codex-tg/
+
+# Local editor and OS state
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+*.tsbuildinfo
+.nyc_output/
+*.tgz

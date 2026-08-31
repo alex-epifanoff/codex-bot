@@ -1,0 +1,34 @@
+{
+  "name": "codex-telegram-proxy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A thin Telegram proxy for existing native Codex VS Code sessions.",
+  "author": "alex-epifanoff",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alex-epifanoff/codex-bot.git"
+  },
+  "homepage": "https://github.com/alex-epifanoff/codex-bot#readme",
+  "bugs": {
+    "url": "https://github.com/alex-epifanoff/codex-bot/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "scripts": {
+    "clean": "node scripts/clean.mjs",
+    "build": "npm run clean && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test \"dist/test/**/*.test.js\"",
+    "check": "npm run typecheck && npm test",
+    "start": "node --enable-source-maps dist/src/main.js",
+    "setup:token": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-token.ps1",
+    "setup:identity": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/show-user-id.ps1"
+  },
+  "devDependencies": {
+    "@types/node": "24.13.3",
+    "typescript": "7.0.2"
+  }
+}
