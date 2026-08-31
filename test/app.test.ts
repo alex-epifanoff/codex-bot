@@ -19,6 +19,7 @@ import type {
   CodexApprovalDecision,
   CodexTurnHandle,
   CodexTurnResult,
+  StartNewCodexTurnOptions,
   StartCodexTurnOptions,
 } from "../src/codex/turn.js";
 import type {
@@ -351,6 +352,124 @@ test("issues message-bound opaque callbacks, then switches workspace and exact n
 
   assert.deepEqual(state.state.binding, { workspaceId: "project", threadId: THREAD_ID });
   assert.ok(listCalls >= 2, "thread selection performs a fresh native authorization list");
+});
+
+test("bare /new creates no empty rollout, then the next text starts and binds one native chat", async () => {
+  const events: string[] = [];
+  const state = boundState(events);
+  const api = new FakeApi(events);
+  const newThreadId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  let newStarts = 0;
+  const app = appWith({
+    state,
+    api,
+    startNewTurn: async (options) => {
+      newStarts += 1;
+      events.push(`new:${options.input}`);
+      await options.onThreadCreated(newThreadId);
+      events.push(`created:${state.state.binding.threadId ?? "-"}`);
+      options.onAgentDelta?.("native reply");
+      return {
+        threadId: newThreadId,
+        turnId: "new-turn-1",
+        completion: Promise.resolve(turnResult("completed", "native reply", newThreadId)),
+        async interrupt() {},
+      };
+    },
+  });
+
+  await app.handleUpdate(ownerTextUpdate(1, "/new"));
+  assert.equal(newStarts, 0, "bare /new mirrors VS Code by creating only a draft");
+  assert.deepEqual(state.state.binding, { workspaceId: "project", threadId: null });
+  assert.match(api.sent.at(-1)?.text ?? "", /New chat ready/u);
+
+  await app.handleUpdate(ownerTextUpdate(2, "first native message"));
+  await app.waitForIdle();
+  assert.equal(newStarts, 1);
+  assert.deepEqual(state.state.binding, { workspaceId: "project", threadId: newThreadId });
+  assert.ok(
+    events.indexOf(`binding:project:${newThreadId}`) <
+      events.indexOf(`created:${newThreadId}`),
+    "the exact native id is durably bound inside the creation callback",
+  );
+  assert.match(api.edits.at(-1)?.text ?? "", /native reply/u);
+
+  await app.handleUpdate(ownerTextUpdate(2, "duplicate delivery"));
+  await app.waitForIdle();
+  assert.equal(newStarts, 1, "the journaled Telegram update cannot create a duplicate thread");
+});
+
+test("/new <first message> starts immediately and a failed native setup clears its provisional binding", async () => {
+  const state = boundState();
+  const api = new FakeApi();
+  const newThreadId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  let observedInput = "";
+  const app = appWith({
+    state,
+    api,
+    startNewTurn: async (options) => {
+      observedInput = options.input;
+      await options.onThreadCreated(newThreadId);
+      throw new CodexProcessError("synthetic private creation failure");
+    },
+  });
+
+  await app.handleUpdate(ownerTextUpdate(1, "/new inspect the failing test"));
+  await app.waitForIdle();
+  assert.equal(observedInput, "inspect the failing test");
+  assert.deepEqual(state.state.binding, { workspaceId: "project", threadId: null });
+  const rendered = api.edits.at(-1)?.text ?? api.sent.at(-1)?.text ?? "";
+  assert.match(rendered, /new-chat turn ended unexpectedly/u);
+  assert.doesNotMatch(rendered, /private creation failure/u);
+});
+
+test("/new requires an allowlisted workspace and does not call native creation", async () => {
+  const state = new MemoryStateStore();
+  const api = new FakeApi();
+  let starts = 0;
+  const app = appWith({
+    state,
+    api,
+    startNewTurn: async () => {
+      starts += 1;
+      throw new Error("not reached");
+    },
+  });
+
+  await app.handleUpdate(ownerTextUpdate(1, "/new hello"));
+  await app.waitForIdle();
+  assert.equal(starts, 0);
+  assert.equal(api.sent.at(-1)?.text, "No workspace selected. Use /workspaces.");
+});
+
+test("stop aborts a new native turn while its thread is still being created", async () => {
+  const state = new MemoryStateStore({ workspaceId: "project", threadId: null });
+  const api = new FakeApi();
+  let observedSignal: AbortSignal | undefined;
+  let setupStarted = false;
+  const app = appWith({
+    state,
+    api,
+    stopGraceMs: 10,
+    startNewTurn: (options) => {
+      observedSignal = options.signal;
+      setupStarted = true;
+      return new Promise<CodexTurnHandle>((_resolve, reject) => {
+        options.signal?.addEventListener(
+          "abort",
+          () => reject(new CodexProcessError("closed by new-turn test abort")),
+          { once: true },
+        );
+      });
+    },
+  });
+
+  await app.handleUpdate(ownerTextUpdate(1, "start a new chat slowly"));
+  await eventually(() => setupStarted);
+  await app.handleUpdate(ownerTextUpdate(2, "/stop"));
+  assert.equal(observedSignal?.aborted, true);
+  await app.waitForIdle();
+  assert.deepEqual(state.state.binding, { workspaceId: "project", threadId: null });
 });
 
 test("paginates every authorized native session with opaque navigation callbacks", async () => {
@@ -931,6 +1050,7 @@ function appWith(options: {
   files?: FakeFiles;
   listThreads?: (typeof import("../src/codex/sessions.js"))["listVscodeThreads"];
   readHistory?: (typeof import("../src/codex/sessions.js"))["readVscodeThreadHistory"];
+  startNewTurn?: (options: StartNewCodexTurnOptions) => Promise<CodexTurnHandle>;
   startTurn?: (typeof import("../src/codex/turn.js"))["startCodexTurn"];
   pathGuard?: ProxyPathGuard;
   shutdownTimeoutMs?: number;
@@ -946,6 +1066,11 @@ function appWith(options: {
     listThreads: options.listThreads ?? (async () => [thread]),
     readHistory:
       options.readHistory ?? (async () => historyPage(null)),
+    startNewTurn:
+      options.startNewTurn ??
+      (async () => {
+        throw new Error("Unexpected new native turn in test");
+      }),
     startTurn:
       options.startTurn ??
       (async () => turnHandle(Promise.resolve(turnResult("completed", "done")))),
@@ -1066,9 +1191,13 @@ function indexedThread(index: number): CodexThreadSummary {
   };
 }
 
-function turnResult(status: string, finalText: string): CodexTurnResult {
+function turnResult(
+  status: string,
+  finalText: string,
+  threadId = THREAD_ID,
+): CodexTurnResult {
   return {
-    threadId: THREAD_ID,
+    threadId,
     turnId: "turn-1",
     status,
     streamedText: finalText,

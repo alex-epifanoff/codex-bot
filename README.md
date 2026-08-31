@@ -1,8 +1,8 @@
 # Codex Telegram Proxy
 
-A local, single-user Telegram adapter for the native Codex sessions you already use in the OpenAI VS Code extension.
+A local, single-user Telegram adapter for the native Codex sessions used by the OpenAI VS Code extension.
 
-The bot is deliberately a thin proxy. It starts the Codex binary bundled with the active VS Code extension as a short-lived `app-server` child, resumes an existing native thread by its exact ID, relays one turn, and exits so VS Code can reacquire the thread's writer lock. It does not add an agent harness, alternate model provider, transcript database, or edit Codex rollout files.
+The bot is deliberately a thin proxy. It starts the Codex binary bundled with the active VS Code extension as a short-lived `app-server` child, starts or resumes a native thread, relays one turn, and exits so VS Code can reacquire the thread's writer lock. It does not add an agent harness, alternate model provider, transcript database, or edit Codex rollout files.
 
 > [!IMPORTANT]
 > This is an unofficial, experimental integration and is not affiliated with OpenAI or Telegram. It is compatibility-pinned to the explicitly tested `codex-cli 0.151.0-alpha.7.2` bundle and fails closed on other versions until they are retested.
@@ -11,13 +11,14 @@ The bot is deliberately a thin proxy. It starts the Codex binary bundled with th
 
 - Select any statically allowlisted workspace with `/workspaces`.
 - Select an existing VS Code Codex chat with `/sessions` and switch chats later.
+- Start a new native VS Code-visible chat with `/new` or `/new <first message>`.
 - Read paginated native conversation history with `/history`.
 - Continue the selected chat by sending ordinary text.
 - Upload a document into the selected workspace's bot-owned `.codex-tg\inbox` and optionally attach it to a turn.
 - Request `/download <workspace-relative-path>`, inspect the summary, and explicitly confirm before the bot sends the immutable snapshot.
 - Stop a Telegram-started turn and answer bounded one-time Codex approval requests.
 
-Creating a new native chat from Telegram is not supported by the tested Codex build. Compatibility testing found that app-server-created threads were not indexed by the VS Code extension. Create the chat in VS Code, then use `/refresh` or `/sessions` in Telegram.
+Like VS Code, bare `/new` creates a new-chat draft rather than an empty native rollout. The next ordinary text message performs native `thread/start` and the first `turn/start` on one owned connection; `/new <first message>` performs both immediately. The new thread is accepted only when Codex reports the exact allowlisted working directory and VS Code source, and the completed first turn is discoverable through the native session index. An already-open VS Code window may need its next chat-list refresh before the new chat appears.
 
 Only one writer may own a native session. If VS Code currently owns it, the bot reports `Busy in VS Code`; close or switch away from that chat in VS Code and retry. After each Telegram turn, the short-lived native child closes and hands the session back to VS Code.
 
@@ -37,7 +38,6 @@ Telegram bot conversations are cloud chats and are **not end-to-end encrypted**.
 
 - Windows and Node.js 24.11 or newer.
 - VS Code with the OpenAI Codex extension installed and signed in.
-- At least one existing Codex chat created in VS Code for each workspace you want to use.
 - A Telegram bot created with [@BotFather](https://t.me/BotFather).
 
 This repository does not install a Windows service or scheduled task. The PC must be online, VS Code's Codex installation must remain available, and this process must be running for the Telegram bot to respond.
@@ -111,6 +111,7 @@ For temporary development only, `CODEX_TG_BOT_TOKEN` overrides the DPAPI file. T
 
 - `/workspaces` — choose an allowlisted project.
 - `/sessions` — choose an existing native VS Code Codex chat.
+- `/new [first message]` — prepare a new native chat, optionally starting its first turn immediately.
 - `/history` — show recent native turns; use the inline button for older pages.
 - `/where` — show the current workspace/chat binding without exposing local paths.
 - `/refresh` — refresh the native session list.
@@ -134,7 +135,8 @@ npm run check
 npm audit
 ```
 
-The architecture decision is in `.claude/decisions/0001-direct-native-codex-proxy.md`.
+Architecture decisions: [direct native proxy](.claude/decisions/0001-direct-native-codex-proxy.md)
+and [native new-chat lifecycle](.claude/decisions/0002-native-new-chat-first-turn.md).
 
 ## License
 

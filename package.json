@@ -2,7 +2,7 @@
   "name": "codex-telegram-proxy",
   "version": "0.1.0",
   "private": true,
-  "description": "A thin Telegram proxy for existing native Codex VS Code sessions.",
+  "description": "A thin Telegram proxy for native Codex VS Code sessions.",
   "author": "alex-epifanoff",
   "license": "UNLICENSED",
   "repository": {

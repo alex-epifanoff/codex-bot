@@ -62,6 +62,26 @@ export interface StartCodexTurnOptions extends ListVscodeThreadsOptions, CodexTu
   readonly maxAssistantOutputBytes?: number;
 }
 
+export type CodexThreadCreatedHandler = (threadId: string) => Promise<void> | void;
+
+export interface StartNewCodexTurnOptions extends ListVscodeThreadsOptions, CodexTurnCallbacks {
+  readonly connectionFactory: CodexConnectionFactory;
+  readonly workspaceRoot: string;
+  readonly input: string;
+  /**
+   * Persists the newly-created native thread binding before its first turn starts.
+   * If this callback rejects, no turn is started and the owned connection is closed.
+   */
+  readonly onThreadCreated: CodexThreadCreatedHandler;
+  readonly requestTimeoutMs?: number;
+  readonly completionTimeoutMs?: number;
+  readonly approvalTimeoutMs?: number;
+  /** Cancels setup/completion by closing the owned app-server connection. */
+  readonly signal?: AbortSignal;
+  /** May tighten, but never exceed, the hard 2 MiB native-output ceiling. */
+  readonly maxAssistantOutputBytes?: number;
+}
+
 export interface CodexTurnResult {
   readonly threadId: string;
   readonly turnId: string;
@@ -81,6 +101,28 @@ export interface CodexTurnHandle {
 interface TurnCompletionEvent {
   readonly status: string;
   readonly error: unknown;
+}
+
+type CommonCodexTurnOptions =
+  | StartCodexTurnOptions
+  | StartNewCodexTurnOptions;
+
+interface NormalizedTurnOptions {
+  readonly requestTimeoutMs: number;
+  readonly completionTimeoutMs: number;
+  readonly approvalTimeoutMs: number;
+  readonly maxAssistantOutputBytes: number;
+}
+
+interface PreparedThread {
+  readonly threadId: string;
+  readonly afterCompletion?: () => Promise<void>;
+}
+
+interface PrepareThreadContext {
+  readonly connection: CodexRpcConnection;
+  readonly workspaceRoot: string;
+  readonly requestTimeoutMs: number;
 }
 
 const COMMAND_APPROVAL_METHOD = "item/commandExecution/requestApproval";
@@ -240,8 +282,7 @@ function throwIfTurnAborted(signal: AbortSignal | undefined): void {
   }
 }
 
-export async function startCodexTurn(options: StartCodexTurnOptions): Promise<CodexTurnHandle> {
-  assertCodexThreadId(options.threadId);
+function normalizeTurnOptions(options: CommonCodexTurnOptions): NormalizedTurnOptions {
   if (options.input.trim().length === 0) {
     throw new CodexProtocolError("Codex turn input cannot be empty");
   }
@@ -269,6 +310,238 @@ export async function startCodexTurn(options: StartCodexTurnOptions): Promise<Co
       `maxAssistantOutputBytes cannot exceed ${maximumCodexAssistantOutputBytes}`,
     );
   }
+
+  return {
+    requestTimeoutMs,
+    completionTimeoutMs,
+    approvalTimeoutMs,
+    maxAssistantOutputBytes,
+  };
+}
+
+function threadListOptions(options: CommonCodexTurnOptions): ListVscodeThreadsOptions {
+  return {
+    ...(options.pageSize === undefined ? {} : { pageSize: options.pageSize }),
+    ...(options.maxPages === undefined ? {} : { maxPages: options.maxPages }),
+  };
+}
+
+interface StartTurnOnConnectionOptions extends CodexTurnCallbacks, NormalizedTurnOptions {
+  readonly connection: CodexRpcConnection;
+  readonly threadId: string;
+  readonly input: string;
+  readonly signal: AbortSignal | undefined;
+  readonly removeAbortListener: () => void;
+  readonly afterCompletion: (() => Promise<void>) | undefined;
+}
+
+async function startTurnOnConnection(
+  options: StartTurnOnConnectionOptions,
+): Promise<CodexTurnHandle> {
+  const {
+    connection,
+    threadId,
+    requestTimeoutMs,
+    completionTimeoutMs,
+    approvalTimeoutMs,
+    maxAssistantOutputBytes,
+  } = options;
+  let turnId: string | null = null;
+  let streamedText = "";
+  let streamedBytes = 0;
+  let finalText = "";
+  let completionSettled = false;
+  let resolveCompletion!: (event: TurnCompletionEvent) => void;
+  let rejectCompletion!: (error: Error) => void;
+  const rawCompletion = new Promise<TurnCompletionEvent>((resolve, reject) => {
+    resolveCompletion = resolve;
+    rejectCompletion = reject;
+  });
+
+  const removeNotificationListener = connection.onNotification((notification) => {
+    const eventThreadId = notificationThreadId(notification);
+    if (eventThreadId !== undefined && eventThreadId !== threadId) {
+      return;
+    }
+    const eventTurnId = notificationTurnId(notification);
+    if (turnId === null && eventTurnId !== undefined) {
+      turnId = eventTurnId;
+    }
+    if (turnId !== null && eventTurnId !== undefined && eventTurnId !== turnId) {
+      return;
+    }
+
+    if (notification.method === "item/agentMessage/delta" && isRecord(notification.params)) {
+      const delta = optionalString(notification.params.delta);
+      if (delta !== undefined) {
+        const deltaBytes = Buffer.byteLength(delta, "utf8");
+        if (streamedBytes + deltaBytes > maxAssistantOutputBytes) {
+          if (!completionSettled) {
+            completionSettled = true;
+            rejectCompletion(
+              new CodexProtocolError(
+                `Codex assistant output exceeds ${maxAssistantOutputBytes} bytes`,
+              ),
+            );
+          }
+          return;
+        }
+        streamedBytes += deltaBytes;
+        streamedText += delta;
+        try {
+          options.onAgentDelta?.(delta);
+        } catch {
+          // Transport callbacks are isolated from the native stream.
+        }
+      }
+      return;
+    }
+
+    if (notification.method === "item/completed" && isRecord(notification.params)) {
+      const item = notification.params.item;
+      if (isRecord(item) && item.type === "agentMessage" && typeof item.text === "string") {
+        if (Buffer.byteLength(item.text, "utf8") > maxAssistantOutputBytes) {
+          if (!completionSettled) {
+            completionSettled = true;
+            rejectCompletion(
+              new CodexProtocolError(
+                `Codex final assistant message exceeds ${maxAssistantOutputBytes} bytes`,
+              ),
+            );
+          }
+          return;
+        }
+        finalText = item.text;
+        try {
+          options.onAgentFinal?.(item.text);
+        } catch {
+          // Transport callbacks are isolated from the native stream.
+        }
+      }
+      return;
+    }
+
+    if (
+      notification.method === "turn/completed" &&
+      isRecord(notification.params) &&
+      isRecord(notification.params.turn) &&
+      !completionSettled
+    ) {
+      completionSettled = true;
+      const turn = notification.params.turn;
+      resolveCompletion({
+        status: optionalString(turn.status) ?? "unknown",
+        error: turn.error,
+      });
+    }
+  });
+
+  const removeCloseListener = connection.onClose((error) => {
+    if (!completionSettled) {
+      completionSettled = true;
+      rejectCompletion(
+        error ?? new CodexProcessError("Codex app-server closed before turn completion"),
+      );
+    }
+  });
+
+  connection.setServerRequestHandler((request) =>
+    resolveApproval(
+      request,
+      threadId,
+      () => turnId,
+      options.onApproval,
+      approvalTimeoutMs,
+    ),
+  );
+
+  let startResponse: unknown;
+  try {
+    startResponse = await connection.request<unknown>(
+      "turn/start",
+      {
+        threadId,
+        input: [{ type: "text", text: options.input }],
+      },
+      { timeoutMs: requestTimeoutMs },
+    );
+    throwIfTurnAborted(options.signal);
+  } catch (error) {
+    removeNotificationListener();
+    removeCloseListener();
+    connection.setServerRequestHandler(null);
+    if (isActiveWriterConflict(error)) {
+      throw new CodexBusyError(threadId, { cause: error });
+    }
+    throw error;
+  }
+  if (
+    !isRecord(startResponse) ||
+    !isRecord(startResponse.turn) ||
+    typeof startResponse.turn.id !== "string"
+  ) {
+    removeNotificationListener();
+    removeCloseListener();
+    connection.setServerRequestHandler(null);
+    throw new CodexProtocolError("Codex turn/start returned an invalid response");
+  }
+  const responseTurnId = startResponse.turn.id;
+  if (turnId !== null && turnId !== responseTurnId) {
+    removeNotificationListener();
+    removeCloseListener();
+    connection.setServerRequestHandler(null);
+    throw new CodexProtocolError("Codex turn/start returned a mismatched turn ID");
+  }
+  turnId = responseTurnId;
+
+  const completion = (async (): Promise<CodexTurnResult> => {
+    let completionError: unknown;
+    try {
+      const event = await promiseWithTimeout(
+        rawCompletion,
+        completionTimeoutMs,
+        new CodexRpcTimeoutError("turn/completed", completionTimeoutMs),
+      );
+      await options.afterCompletion?.();
+      return {
+        threadId,
+        turnId: responseTurnId,
+        status: event.status,
+        streamedText,
+        finalText: finalText.length > 0 ? finalText : streamedText,
+        error: event.error,
+      };
+    } catch (error) {
+      completionError = error;
+      throw error;
+    } finally {
+      options.removeAbortListener();
+      removeNotificationListener();
+      removeCloseListener();
+      connection.setServerRequestHandler(null);
+      await closePreservingError(connection, completionError);
+    }
+  })();
+
+  return {
+    threadId,
+    turnId: responseTurnId,
+    completion,
+    interrupt: async () => {
+      await connection.request<unknown>(
+        "turn/interrupt",
+        { threadId, turnId: responseTurnId },
+        { timeoutMs: requestTimeoutMs },
+      );
+    },
+  };
+}
+
+async function startOwnedCodexTurn(
+  options: CommonCodexTurnOptions,
+  prepareThread: (context: PrepareThreadContext) => Promise<PreparedThread>,
+): Promise<CodexTurnHandle> {
+  const normalized = normalizeTurnOptions(options);
   throwIfTurnAborted(options.signal);
   const workspaceRoot = await canonicalizeWorkspaceRoot(options.workspaceRoot);
   throwIfTurnAborted(options.signal);
@@ -291,10 +564,49 @@ export async function startCodexTurn(options: StartCodexTurnOptions): Promise<Co
 
   try {
     throwIfTurnAborted(options.signal);
-    await authorizeVscodeThread(connection, workspaceRoot, options.threadId, {
-      ...(options.pageSize === undefined ? {} : { pageSize: options.pageSize }),
-      ...(options.maxPages === undefined ? {} : { maxPages: options.maxPages }),
+    const prepared = await prepareThread({
+      connection,
+      workspaceRoot,
+      requestTimeoutMs: normalized.requestTimeoutMs,
     });
+    throwIfTurnAborted(options.signal);
+    return await startTurnOnConnection({
+      connection,
+      threadId: prepared.threadId,
+      input: options.input,
+      signal: options.signal,
+      removeAbortListener,
+      afterCompletion: prepared.afterCompletion,
+      ...normalized,
+      ...(options.onAgentDelta === undefined ? {} : { onAgentDelta: options.onAgentDelta }),
+      ...(options.onAgentFinal === undefined ? {} : { onAgentFinal: options.onAgentFinal }),
+      ...(options.onApproval === undefined ? {} : { onApproval: options.onApproval }),
+    });
+  } catch (error) {
+    setupError = error;
+    throw error;
+  } finally {
+    if (setupError !== undefined) {
+      removeAbortListener();
+      connection.setServerRequestHandler(null);
+      await closePreservingError(connection, setupError);
+    }
+  }
+}
+
+export async function startCodexTurn(options: StartCodexTurnOptions): Promise<CodexTurnHandle> {
+  assertCodexThreadId(options.threadId);
+  return startOwnedCodexTurn(options, async ({
+    connection,
+    workspaceRoot,
+    requestTimeoutMs,
+  }) => {
+    await authorizeVscodeThread(
+      connection,
+      workspaceRoot,
+      options.threadId,
+      threadListOptions(options),
+    );
     throwIfTurnAborted(options.signal);
 
     let resumeResponse: unknown;
@@ -328,202 +640,63 @@ export async function startCodexTurn(options: StartCodexTurnOptions): Promise<Co
       throw new CodexThreadAuthorizationError(options.threadId, workspaceRoot);
     }
 
-    let turnId: string | null = null;
-    let streamedText = "";
-    let streamedBytes = 0;
-    let finalText = "";
-    let completionSettled = false;
-    let resolveCompletion!: (event: TurnCompletionEvent) => void;
-    let rejectCompletion!: (error: Error) => void;
-    const rawCompletion = new Promise<TurnCompletionEvent>((resolve, reject) => {
-      resolveCompletion = resolve;
-      rejectCompletion = reject;
-    });
+    return { threadId: options.threadId };
+  });
+}
 
-    const removeNotificationListener = connection.onNotification((notification) => {
-      const eventThreadId = notificationThreadId(notification);
-      if (eventThreadId !== undefined && eventThreadId !== options.threadId) {
-        return;
-      }
-      const eventTurnId = notificationTurnId(notification);
-      if (turnId === null && eventTurnId !== undefined) {
-        turnId = eventTurnId;
-      }
-      if (turnId !== null && eventTurnId !== undefined && eventTurnId !== turnId) {
-        return;
-      }
-
-      if (notification.method === "item/agentMessage/delta" && isRecord(notification.params)) {
-        const delta = optionalString(notification.params.delta);
-        if (delta !== undefined) {
-          const deltaBytes = Buffer.byteLength(delta, "utf8");
-          if (streamedBytes + deltaBytes > maxAssistantOutputBytes) {
-            if (!completionSettled) {
-              completionSettled = true;
-              rejectCompletion(
-                new CodexProtocolError(
-                  `Codex assistant output exceeds ${maxAssistantOutputBytes} bytes`,
-                ),
-              );
-            }
-            return;
-          }
-          streamedBytes += deltaBytes;
-          streamedText += delta;
-          try {
-            options.onAgentDelta?.(delta);
-          } catch {
-            // Transport callbacks are isolated from the native stream.
-          }
-        }
-        return;
-      }
-
-      if (notification.method === "item/completed" && isRecord(notification.params)) {
-        const item = notification.params.item;
-        if (isRecord(item) && item.type === "agentMessage" && typeof item.text === "string") {
-          if (Buffer.byteLength(item.text, "utf8") > maxAssistantOutputBytes) {
-            if (!completionSettled) {
-              completionSettled = true;
-              rejectCompletion(
-                new CodexProtocolError(
-                  `Codex final assistant message exceeds ${maxAssistantOutputBytes} bytes`,
-                ),
-              );
-            }
-            return;
-          }
-          finalText = item.text;
-          try {
-            options.onAgentFinal?.(item.text);
-          } catch {
-            // Transport callbacks are isolated from the native stream.
-          }
-        }
-        return;
-      }
-
-      if (
-        notification.method === "turn/completed" &&
-        isRecord(notification.params) &&
-        isRecord(notification.params.turn) &&
-        !completionSettled
-      ) {
-        completionSettled = true;
-        const turn = notification.params.turn;
-        resolveCompletion({
-          status: optionalString(turn.status) ?? "unknown",
-          error: turn.error,
-        });
-      }
-    });
-
-    const removeCloseListener = connection.onClose((error) => {
-      if (!completionSettled) {
-        completionSettled = true;
-        rejectCompletion(
-          error ?? new CodexProcessError("Codex app-server closed before turn completion"),
-        );
-      }
-    });
-
-    connection.setServerRequestHandler((request) =>
-      resolveApproval(
-        request,
-        options.threadId,
-        () => turnId,
-        options.onApproval,
-        approvalTimeoutMs,
-      ),
+export async function startNewCodexTurn(
+  options: StartNewCodexTurnOptions,
+): Promise<CodexTurnHandle> {
+  return startOwnedCodexTurn(options, async ({
+    connection,
+    workspaceRoot,
+    requestTimeoutMs,
+  }) => {
+    const startResponse = await connection.request<unknown>(
+      "thread/start",
+      {
+        cwd: workspaceRoot,
+        ephemeral: false,
+        threadSource: "user",
+      },
+      { timeoutMs: requestTimeoutMs },
     );
-
-    let startResponse: unknown;
+    throwIfTurnAborted(options.signal);
+    if (!isRecord(startResponse) || !isRecord(startResponse.thread)) {
+      throw new CodexProtocolError("Codex thread/start returned an invalid response");
+    }
+    const createdThread = startResponse.thread;
+    if (typeof createdThread.id !== "string") {
+      throw new CodexProtocolError("Codex thread/start returned an invalid thread ID");
+    }
+    assertCodexThreadId(createdThread.id);
+    const threadId = createdThread.id;
+    if (createdThread.source !== "vscode" || typeof createdThread.cwd !== "string") {
+      throw new CodexThreadAuthorizationError(threadId, workspaceRoot);
+    }
+    let createdCwd: string;
     try {
-      startResponse = await connection.request<unknown>(
-        "turn/start",
-        {
-          threadId: options.threadId,
-          input: [{ type: "text", text: options.input }],
-        },
-        { timeoutMs: requestTimeoutMs },
-      );
-      throwIfTurnAborted(options.signal);
-    } catch (error) {
-      removeNotificationListener();
-      removeCloseListener();
-      connection.setServerRequestHandler(null);
-      if (isActiveWriterConflict(error)) {
-        throw new CodexBusyError(options.threadId, { cause: error });
-      }
-      throw error;
+      createdCwd = await realpath(createdThread.cwd);
+    } catch {
+      throw new CodexThreadAuthorizationError(threadId, workspaceRoot);
     }
-    if (
-      !isRecord(startResponse) ||
-      !isRecord(startResponse.turn) ||
-      typeof startResponse.turn.id !== "string"
-    ) {
-      removeNotificationListener();
-      removeCloseListener();
-      connection.setServerRequestHandler(null);
-      throw new CodexProtocolError("Codex turn/start returned an invalid response");
+    if (!areEquivalentPaths(workspaceRoot, createdCwd)) {
+      throw new CodexThreadAuthorizationError(threadId, workspaceRoot);
     }
-    const responseTurnId = startResponse.turn.id;
-    if (turnId !== null && turnId !== responseTurnId) {
-      removeNotificationListener();
-      removeCloseListener();
-      connection.setServerRequestHandler(null);
-      throw new CodexProtocolError("Codex turn/start returned a mismatched turn ID");
-    }
-    turnId = responseTurnId;
 
-    const completion = (async (): Promise<CodexTurnResult> => {
-      let completionError: unknown;
-      try {
-        const event = await promiseWithTimeout(
-          rawCompletion,
-          completionTimeoutMs,
-          new CodexRpcTimeoutError("turn/completed", completionTimeoutMs),
-        );
-        return {
-          threadId: options.threadId,
-          turnId: responseTurnId,
-          status: event.status,
-          streamedText,
-          finalText: finalText.length > 0 ? finalText : streamedText,
-          error: event.error,
-        };
-      } catch (error) {
-        completionError = error;
-        throw error;
-      } finally {
-        removeAbortListener();
-        removeNotificationListener();
-        removeCloseListener();
-        connection.setServerRequestHandler(null);
-        await closePreservingError(connection, completionError);
-      }
-    })();
+    await options.onThreadCreated(threadId);
+    throwIfTurnAborted(options.signal);
 
     return {
-      threadId: options.threadId,
-      turnId: responseTurnId,
-      completion,
-      interrupt: async () => {
-        await connection.request<unknown>(
-          "turn/interrupt",
-          { threadId: options.threadId, turnId: responseTurnId },
-          { timeoutMs: requestTimeoutMs },
+      threadId,
+      afterCompletion: async () => {
+        await authorizeVscodeThread(
+          connection,
+          workspaceRoot,
+          threadId,
+          threadListOptions(options),
         );
       },
     };
-  } catch (error) {
-    setupError = error;
-    throw error;
-  } finally {
-    if (setupError !== undefined) {
-      removeAbortListener();
-      connection.setServerRequestHandler(null);
-      await closePreservingError(connection, setupError);
-    }
-  }
+  });
 }

@@ -18,11 +18,13 @@ import {
   type CodexThreadSummary,
 } from "./codex/sessions.js";
 import {
+  startNewCodexTurn,
   startCodexTurn,
   type CodexApprovalDecision,
   type CodexApprovalRequest,
   type CodexTurnHandle,
   type CodexTurnResult,
+  type StartNewCodexTurnOptions,
   type StartCodexTurnOptions,
 } from "./codex/turn.js";
 import type {
@@ -158,6 +160,7 @@ export interface ProxyAppDependencies {
   readonly activeTurns?: ActiveTurnRegistry;
   readonly listThreads?: typeof listVscodeThreads;
   readonly readHistory?: typeof readVscodeThreadHistory;
+  readonly startNewTurn?: typeof startNewCodexTurn;
   readonly startTurn?: typeof startCodexTurn;
   readonly createRenderer?: (
     options: TelegramStreamingRendererOptions,
@@ -220,6 +223,7 @@ export class CodexTelegramProxyApp {
   readonly #activeTurns: ActiveTurnRegistry;
   readonly #listThreads: typeof listVscodeThreads;
   readonly #readHistory: typeof readVscodeThreadHistory;
+  readonly #startNewTurn: typeof startNewCodexTurn;
   readonly #startTurn: typeof startCodexTurn;
   readonly #createRenderer: (options: TelegramStreamingRendererOptions) => ProxyStreamingRenderer;
   readonly #openOutboundBlob: (absolutePath: string) => Promise<Blob>;
@@ -251,6 +255,7 @@ export class CodexTelegramProxyApp {
     this.#activeTurns = dependencies.activeTurns ?? new ActiveTurnRegistry();
     this.#listThreads = dependencies.listThreads ?? listVscodeThreads;
     this.#readHistory = dependencies.readHistory ?? readVscodeThreadHistory;
+    this.#startNewTurn = dependencies.startNewTurn ?? startNewCodexTurn;
     this.#startTurn = dependencies.startTurn ?? startCodexTurn;
     this.#createRenderer =
       dependencies.createRenderer ?? ((options) => new TelegramStreamingRenderer(options));
@@ -384,16 +389,16 @@ export class CodexTelegramProxyApp {
     const parsed = parseTelegramText(update.message.text ?? "");
     if (parsed.kind === "empty") return;
     if (parsed.kind === "unknown-command") {
-      await this.#sendText(
-        context,
-        parsed.name === "new"
-          ? "New chats are not supported by the direct proxy. Create the chat in VS Code, then use /refresh."
-          : "Unknown command. Use /help for the supported commands.",
-      );
+      await this.#sendText(context, "Unknown command. Use /help for the supported commands.");
       return;
     }
     if (parsed.kind === "prompt") {
-      await this.#launchBoundTurn(context, parsed.text);
+      const state = await this.#state.load();
+      if (state.binding.workspaceId !== null && state.binding.threadId === null) {
+        await this.#launchNewTurn(context, parsed.text);
+      } else {
+        await this.#launchBoundTurn(context, parsed.text);
+      }
       return;
     }
 
@@ -408,6 +413,9 @@ export class CodexTelegramProxyApp {
       case "sessions":
       case "refresh":
         await this.#showSessions(context);
+        return;
+      case "new":
+        await this.#beginNewChat(context, parsed.argument);
         return;
       case "history":
         await this.#showHistory(context, null);
@@ -470,7 +478,10 @@ export class CodexTelegramProxyApp {
         this.#assertBindingMutable();
         const workspace = this.#workspace(action.workspaceId);
         await this.#state.setBinding(workspace.id, null);
-        await this.#sendText(context, `Workspace selected: ${workspace.label}\nUse /sessions to select a chat.`);
+        await this.#sendText(
+          context,
+          `Workspace selected: ${workspace.label}\nUse /sessions to select a chat, or send text to start a new one.`,
+        );
         return;
       }
       case "select_thread": {
@@ -556,6 +567,27 @@ export class CodexTelegramProxyApp {
     );
   }
 
+  async #beginNewChat(context: MessageContext, firstMessage: string): Promise<void> {
+    this.#assertBindingMutable();
+    const state = await this.#state.load();
+    const workspace = this.#boundWorkspace(state);
+
+    // A new-chat action supersedes any outstanding selection or file callback.
+    // Conversation content is still created only by the native first turn.
+    this.#callbacks.clear();
+    this.#menuBindings.clear();
+    await this.#state.setBinding(workspace.id, null);
+
+    if (firstMessage.length === 0) {
+      await this.#sendText(
+        context,
+        `New chat ready in ${workspace.label}. Send its first message, or use /new <first message>.`,
+      );
+      return;
+    }
+    await this.#launchNewTurn(context, firstMessage);
+  }
+
   async #showSessions(context: MessageContext, requestedOffset = 0): Promise<void> {
     if (!Number.isSafeInteger(requestedOffset) || requestedOffset < 0) {
       throw new UserVisibleError("That sessions page is no longer valid. Run /sessions again.");
@@ -568,7 +600,10 @@ export class CodexTelegramProxyApp {
       if (await this.#threadCwdMatches(workspace, thread)) authorizedThreads.push(thread);
     }
     if (authorizedThreads.length === 0) {
-      await this.#sendText(context, `No VS Code Codex chats found for ${workspace.label}.`);
+      await this.#sendText(
+        context,
+        `No VS Code Codex chats found for ${workspace.label}. Send text to start one.`,
+      );
       return;
     }
 
@@ -656,7 +691,10 @@ export class CodexTelegramProxyApp {
     }
     const workspace = this.#workspace(state.binding.workspaceId);
     if (state.binding.threadId === null) {
-      await this.#sendText(context, `Workspace: ${workspace.label}\nNo chat selected. Use /sessions.`);
+      await this.#sendText(
+        context,
+        `Workspace: ${workspace.label}\nNo chat selected. Use /sessions, /new, or send text to start a new chat.`,
+      );
       return;
     }
     const thread = await this.#authorizeThread(workspace, state.binding.threadId);
@@ -829,6 +867,172 @@ export class CodexTelegramProxyApp {
       ],
       state.revision,
     );
+  }
+
+  async #launchNewTurn(context: MessageContext, input: string): Promise<void> {
+    const state = await this.#state.load();
+    const workspace = this.#boundWorkspace(state);
+    if (state.binding.threadId !== null) {
+      throw new UserVisibleError("Use /new before starting a different chat.");
+    }
+
+    let lease: ActiveTurnLease;
+    try {
+      lease = this.#activeTurns.acquire(`pending-new:${workspace.id}:${this.#createOpaqueId()}`);
+    } catch (error) {
+      if (error instanceof TurnAlreadyActiveError) {
+        throw new UserVisibleError("Another Telegram-started Codex turn is already running.");
+      }
+      throw error;
+    }
+
+    let nativeHandle: CodexTurnHandle | undefined;
+    const turnController = new AbortController();
+    const turnSignal = AbortSignal.any([
+      this.#lifetime.signal,
+      turnController.signal,
+    ]);
+    lease.setInterrupt(async () => {
+      const handle = nativeHandle;
+      if (handle === undefined) {
+        turnController.abort();
+        return;
+      }
+      const interruptSettled = await settlesWithin(handle.interrupt(), this.#stopGraceMs);
+      if (!interruptSettled) {
+        turnController.abort();
+        return;
+      }
+      const completionSettled = await settlesWithin(handle.completion, this.#stopGraceMs);
+      if (!completionSettled) turnController.abort();
+    });
+
+    let task!: Promise<void>;
+    task = this.#executeNewTurn(
+      context,
+      workspace,
+      input,
+      lease,
+      turnSignal,
+      (handle) => {
+        nativeHandle = handle;
+        lease.setNativeTurnId(handle.turnId);
+      },
+    )
+      .catch(() => {
+        this.#notifyDetached(
+          context,
+          "The supervised Codex turn ended unexpectedly. Use /sessions to inspect native state.",
+        );
+      })
+      .finally(() => {
+        turnController.abort();
+        lease.release();
+        this.#denyApprovalsForLease(lease.id);
+        this.#backgroundTasks.delete(task);
+      });
+    this.#backgroundTasks.add(task);
+  }
+
+  async #executeNewTurn(
+    context: MessageContext,
+    workspace: WorkspaceConfig,
+    input: string,
+    lease: ActiveTurnLease,
+    turnSignal: AbortSignal,
+    onHandle: (handle: CodexTurnHandle) => void,
+  ): Promise<void> {
+    const renderer = this.#createRenderer({
+      api: this.#api,
+      chatId: context.chatId,
+      ...(context.messageThreadId === undefined
+        ? {}
+        : { messageThreadId: context.messageThreadId }),
+      initialText: "Starting new Codex chat...",
+      maximumAccumulatedBytes: defaultTelegramAccumulatedBytes,
+      onError: () => undefined,
+    });
+    let receivedDelta = false;
+    try {
+      await renderer.start(turnSignal);
+    } catch {
+      this.#notifyDetached(context, "Telegram delivery failed before the Codex turn was started.");
+      return;
+    }
+
+    let createdThreadId: string | undefined;
+    const options: StartNewCodexTurnOptions = {
+      connectionFactory: this.#connectionFactory,
+      workspaceRoot: workspace.canonicalRoot,
+      input,
+      approvalTimeoutMs: this.#approvalTimeoutMs,
+      signal: turnSignal,
+      onThreadCreated: async (threadId) => {
+        const current = await this.#state.load();
+        if (
+          current.binding.workspaceId !== workspace.id ||
+          current.binding.threadId !== null
+        ) {
+          throw new CodexThreadAuthorizationError(threadId, workspace.canonicalRoot);
+        }
+        await this.#state.setBinding(workspace.id, threadId);
+        createdThreadId = threadId;
+        lease.setThreadId(threadId);
+      },
+      onAgentDelta: (delta) => {
+        receivedDelta = true;
+        renderer.append(delta);
+      },
+      onApproval: (request) => this.#requestApproval(context, lease.id, request),
+    };
+
+    let result: CodexTurnResult;
+    try {
+      const handle = await this.#startNewTurn(options);
+      onHandle(handle);
+      result = await handle.completion;
+    } catch {
+      if (createdThreadId !== undefined) {
+        await this.#clearFailedNewBinding(workspace.id, createdThreadId).catch(() => undefined);
+      }
+      const message =
+        turnSignal.aborted && !this.#lifetime.signal.aborted
+          ? "The Codex turn was stopped."
+          : "The native new-chat turn ended unexpectedly. Use /sessions to recover any persisted chat; nothing was retried.";
+      try {
+        renderer.append(message);
+        await renderer.finish(turnSignal);
+      } catch {
+        this.#notifyDetached(context, "Telegram delivery failed. Use /sessions to inspect native state.");
+      }
+      return;
+    }
+
+    try {
+      if (!receivedDelta && result.finalText.length > 0) renderer.append(result.finalText);
+      const statusNotice = codexStatusNotice(result.status);
+      if (statusNotice !== null) {
+        renderer.append(
+          `${receivedDelta || result.finalText.length > 0 ? "\n\n" : ""}${statusNotice}`,
+        );
+      }
+      await renderer.finish(turnSignal);
+    } catch {
+      this.#notifyDetached(
+        context,
+        "The Codex turn completed, but Telegram delivery failed. Use /history to read the native result.",
+      );
+    }
+  }
+
+  async #clearFailedNewBinding(workspaceId: string, threadId: string): Promise<void> {
+    const current = await this.#state.load();
+    if (
+      current.binding.workspaceId === workspaceId &&
+      current.binding.threadId === threadId
+    ) {
+      await this.#state.setBinding(workspaceId, null);
+    }
   }
 
   async #launchBoundTurn(context: MessageContext, input: string): Promise<void> {
@@ -1201,7 +1405,9 @@ export class CodexTelegramProxyApp {
     const state = await this.#state.load();
     const workspace = this.#boundWorkspace(state);
     if (state.binding.threadId === null) {
-      throw new UserVisibleError("No chat selected. Use /sessions.");
+      throw new UserVisibleError(
+        "No chat selected. Use /sessions, or send text to start a new chat.",
+      );
     }
     const thread = await this.#authorizeThread(workspace, state.binding.threadId);
     return { state, workspace, thread };

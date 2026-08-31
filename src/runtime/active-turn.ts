@@ -16,6 +16,7 @@ export class TurnAlreadyActiveError extends Error {
 
 export interface ActiveTurnLease {
   readonly id: string;
+  setThreadId(threadId: string): void;
   setNativeTurnId(turnId: string): void;
   setInterrupt(handler: () => Promise<void>): void;
   release(): void;
@@ -59,6 +60,10 @@ export class ActiveTurnRegistry {
 
     return {
       id: leaseId,
+      setThreadId: (nextThreadId) => {
+        const active = this.#requireLease(leaseId);
+        active.snapshot = { ...active.snapshot, threadId: nextThreadId };
+      },
       setNativeTurnId: (turnId) => {
         const active = this.#requireLease(leaseId);
         active.snapshot = { ...active.snapshot, nativeTurnId: turnId };

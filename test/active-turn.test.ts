@@ -18,6 +18,8 @@ test("holds one global turn and releases idempotently", () => {
     startedAt: 42,
   });
   assert.throws(() => registry.acquire("thread-b"), TurnAlreadyActiveError);
+  lease.setThreadId("thread-new");
+  assert.equal(registry.current?.threadId, "thread-new");
   lease.setNativeTurnId("turn-a");
   assert.equal(registry.current?.nativeTurnId, "turn-a");
   lease.release();

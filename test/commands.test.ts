@@ -23,10 +23,23 @@ test("parses commands, bot suffixes, and arguments", () => {
   });
 });
 
-test("distinguishes unknown and empty input", () => {
+test("parses native new-chat commands", () => {
   assert.deepEqual(parseTelegramText("/new"), {
-    kind: "unknown-command",
+    kind: "command",
     name: "new",
+    argument: "",
+  });
+  assert.deepEqual(parseTelegramText("/new@my_bot Fix the failing test"), {
+    kind: "command",
+    name: "new",
+    argument: "Fix the failing test",
+  });
+});
+
+test("distinguishes unknown and empty input", () => {
+  assert.deepEqual(parseTelegramText("/bogus"), {
+    kind: "unknown-command",
+    name: "bogus",
   });
   assert.deepEqual(parseTelegramText("   "), { kind: "empty" });
 });

@@ -3,6 +3,7 @@ export type BotCommandName =
   | "help"
   | "workspaces"
   | "sessions"
+  | "new"
   | "history"
   | "where"
   | "refresh"
@@ -33,6 +34,7 @@ const COMMAND_NAMES = new Set<BotCommandName>([
   "help",
   "workspaces",
   "sessions",
+  "new",
   "history",
   "where",
   "refresh",
@@ -66,6 +68,7 @@ export const HELP_TEXT = [
   "",
   "/workspaces — select an allowlisted project",
   "/sessions — select an existing VS Code Codex chat",
+  "/new [first message] — start a new native chat in the selected workspace",
   "/history — show recent native conversation turns",
   "/where — show the current binding",
   "/refresh — refresh native sessions",
@@ -73,7 +76,7 @@ export const HELP_TEXT = [
   "/unbind — clear the selected session",
   "/download <relative-path> — prepare a workspace file for confirmation",
   "",
-  "Send text to continue the selected native Codex chat. Send a document to stage it in the selected workspace.",
+  "Send text to continue the selected native Codex chat. After /new, the next text starts its first turn. Send a document to stage it in the selected workspace.",
   "",
-  "New chats must currently be created in VS Code. If a session is open there, Telegram may report Busy in VS Code.",
+  "If a session is open in VS Code, Telegram may report Busy in VS Code.",
 ].join("\n");
