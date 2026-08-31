@@ -73,7 +73,6 @@ test("inbound staging is collision-free, hashed, and stored only in the owned in
 });
 
 test("inbound staging rejects dangerous names, byte overruns, and inbox quota overruns", async (t) => {
-  assert.throws(() => sanitizeInboundFilename("setup.exe"), (error: unknown) => error instanceof FileTransferError && error.code === "disallowed_type");
   assert.throws(() => sanitizeInboundFilename(".."), (error: unknown) => error instanceof FileTransferError && error.code === "invalid_filename");
 
   const subject = await fixture(t, { upload: 8, quota: 8 });
@@ -102,6 +101,115 @@ test("inbound staging rejects dangerous names, byte overruns, and inbox quota ov
     }),
     (error: unknown) => error instanceof FileTransferError && error.code === "quota_exceeded",
   );
+});
+
+test("inbound filename policy rejects Windows-active families after normalization", () => {
+  const blockedExtensions = [
+    ".application",
+    ".appinstaller",
+    ".appref-ms",
+    ".appx",
+    ".appxbundle",
+    ".bat",
+    ".cdxml",
+    ".chm",
+    ".cmd",
+    ".com",
+    ".cpl",
+    ".dll",
+    ".exe",
+    ".hta",
+    ".inf",
+    ".ins",
+    ".isp",
+    ".jar",
+    ".js",
+    ".jse",
+    ".lnk",
+    ".msc",
+    ".msi",
+    ".msix",
+    ".msixbundle",
+    ".msp",
+    ".mst",
+    ".msu",
+    ".pif",
+    ".ps1",
+    ".ps1xml",
+    ".ps2",
+    ".ps2xml",
+    ".psc1",
+    ".psc2",
+    ".psd1",
+    ".psdm1",
+    ".psm1",
+    ".pssc",
+    ".reg",
+    ".scf",
+    ".scr",
+    ".sct",
+    ".shb",
+    ".shs",
+    ".sys",
+    ".url",
+    ".vb",
+    ".vbe",
+    ".vbs",
+    ".vbscript",
+    ".ws",
+    ".wsc",
+    ".wsf",
+    ".wsh",
+  ] as const;
+
+  for (const extension of blockedExtensions) {
+    assert.throws(
+      () => sanitizeInboundFilename(`payload${extension}`),
+      (error: unknown) =>
+        error instanceof FileTransferError && error.code === "disallowed_type",
+      extension,
+    );
+  }
+
+  for (const filename of [
+    "RUN.PS1",
+    "notes.txt.cmd",
+    "script\uFF0Ebat",
+    ".CMD",
+    ".PS1",
+  ]) {
+    assert.throws(
+      () => sanitizeInboundFilename(filename),
+      (error: unknown) =>
+        error instanceof FileTransferError && error.code === "disallowed_type",
+      filename,
+    );
+  }
+
+  for (const filename of ["source.ts", "data.json", "notes.txt", "sources.zip"]) {
+    assert.equal(sanitizeInboundFilename(filename), filename);
+  }
+});
+
+test("active inbound names are rejected before staging consumes content", async (t) => {
+  const subject = await fixture(t);
+  let contentConsumed = false;
+  async function* activeContent(): AsyncGenerator<Uint8Array> {
+    contentConsumed = true;
+    yield Buffer.from("Write-Output unsafe", "utf8");
+  }
+
+  await assert.rejects(
+    subject.service.stageInbound({
+      workspaceId: "project",
+      originalName: "review.ps1",
+      content: activeContent(),
+    }),
+    (error: unknown) =>
+      error instanceof FileTransferError && error.code === "disallowed_type",
+  );
+  assert.equal(contentConsumed, false);
+  await assert.rejects(access(win32.join(subject.root, ".codex-tg")));
 });
 
 test("an existing unowned .codex-tg directory is never adopted", async (t) => {

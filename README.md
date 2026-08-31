@@ -29,7 +29,7 @@ Only one writer may own a native session. If VS Code currently owns it, the bot 
 - The proxy uses outbound long polling and refuses to start while a Telegram webhook is configured.
 - No conversation content is persisted by this project. Codex remains the source of truth.
 - The Telegram token is stored with Windows per-user DPAPI, outside the repository. An environment variable is available only for development.
-- Upload names, sizes, quotas, path traversal, reparse points, and active file types are checked before staging.
+- Upload names, sizes, quotas, path traversal, reparse points, and common Windows-active file extensions are checked before staging.
 - Downloads deny known secret paths/files, hard links, reparse escapes, oversized files, and unconfirmed requests.
 
 Telegram bot conversations are cloud chats and are **not end-to-end encrypted**. Telegram can receive prompts, responses, uploaded files, and approved downloads. Keep the bot private and send only material you are willing to place in Telegram's cloud.
@@ -120,7 +120,9 @@ For temporary development only, `CODEX_TG_BOT_TOKEN` overrides the DPAPI file. T
 - `/download <relative-path>` — prepare a safe workspace file, then ask for confirmation.
 - `/help` — show the command summary.
 
-Sending a document does not overwrite an existing file. Its content is staged as the fixed inert basename `.codex-tg\inbox\<opaque-id>\payload.bin`; the sanitized original filename is retained only as display metadata. The bot then asks whether to reference that staged path in the selected chat. Finished staged uploads remain ordinary workspace files until you remove them locally.
+Sending a document does not overwrite an existing file. Its content is staged as the fixed inert basename `.codex-tg\inbox\<opaque-id>\payload.bin`; the sanitized original filename is retained only as display metadata. The bot rejects common Windows command-shell, PowerShell, Windows Script Host, HTA, shell-scriptlet, and installer/deployment extensions before reading their content. The bot then asks whether to reference that staged path in the selected chat. Finished staged uploads remain ordinary workspace files until you remove them locally.
+
+The extension check is defense-in-depth filename hygiene, not malware scanning or content validation; renamed content can bypass any extension list. Treat uploaded content as untrusted data and do not approve commands, file changes, or additional permissions merely because an attachment requests them.
 
 Add `.codex-tg/` to the `.gitignore` of **every allowlisted project** so staged Telegram uploads cannot be committed accidentally:
 

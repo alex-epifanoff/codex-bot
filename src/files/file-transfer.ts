@@ -30,27 +30,62 @@ const COMPLETED_INBOUND_ID = /^u-[a-f0-9]{32}$/u;
 const PENDING_INBOUND_ID = /^\.pending-u-[a-f0-9]{32}$/u;
 const DEFAULT_SNAPSHOT_TTL_MS = 5 * 60 * 1_000;
 const MAX_SNAPSHOT_TTL_MS = 15 * 60 * 1_000;
-const ACTIVE_FILE_EXTENSION = new Set([
+const BLOCKED_INBOUND_FILE_EXTENSIONS = new Set([
+  ".application",
+  ".appinstaller",
   ".appref-ms",
+  ".appx",
+  ".appxbundle",
+  ".bat",
+  ".cdxml",
   ".chm",
+  ".cmd",
   ".com",
   ".cpl",
   ".dll",
   ".exe",
+  ".hta",
   ".inf",
   ".ins",
   ".isp",
   ".jar",
+  ".js",
+  ".jse",
   ".lnk",
   ".msc",
   ".msi",
+  ".msix",
+  ".msixbundle",
   ".msp",
   ".mst",
+  ".msu",
   ".pif",
+  ".ps1",
+  ".ps1xml",
+  ".ps2",
+  ".ps2xml",
+  ".psc1",
+  ".psc2",
+  ".psd1",
+  ".psdm1",
+  ".psm1",
+  ".pssc",
   ".reg",
+  ".scf",
   ".scr",
+  ".sct",
+  ".shb",
+  ".shs",
   ".sys",
   ".url",
+  ".vb",
+  ".vbe",
+  ".vbs",
+  ".vbscript",
+  ".ws",
+  ".wsc",
+  ".wsf",
+  ".wsh",
 ]);
 const SECRET_DIRECTORY = new Set([
   ".aws",
@@ -152,7 +187,11 @@ function foldPath(value: string): string {
 }
 
 function extensionOf(filename: string): string {
-  return win32.extname(filename).toLowerCase();
+  const folded = filename.toLowerCase();
+  const extension = win32.extname(folded);
+  // node:path treats a basename such as `.cmd` as extensionless. For this
+  // policy, an extension-only dotfile is still the corresponding active type.
+  return extension.length > 0 ? extension : folded.startsWith(".") ? folded : "";
 }
 
 function validateLimit(value: number, label: string): void {
@@ -175,7 +214,7 @@ export function sanitizeInboundFilename(input: string): string {
   ) {
     throw new FileTransferError("invalid_filename", "The uploaded filename is not safe on Windows");
   }
-  if (ACTIVE_FILE_EXTENSION.has(extensionOf(filename))) {
+  if (BLOCKED_INBOUND_FILE_EXTENSIONS.has(extensionOf(filename))) {
     throw new FileTransferError("disallowed_type", "This active file type is not accepted by the upload policy");
   }
   return filename;
